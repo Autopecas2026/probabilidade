@@ -942,10 +942,12 @@ void ReconstruirPlacar()
    ArrayResize(placar, 0);
    string pref   = PrefixoObjetos + "RES_";
    int    prefLn = StringLen(pref);
-   int    total  = ObjectsTotal(0);
+   //--- 3 argumentos explícitos: evita ambiguidade entre as sobrecargas
+   //    ObjectsTotal(int) e ObjectsTotal(long,int,int) em algumas builds do MT4
+   int    total  = ObjectsTotal(0, -1, -1);
    for(int i = 0; i < total; i++)
    {
-      string n = ObjectName(0, i);
+      string n = ObjectName(0, i, -1, -1);
       if(StringFind(n, pref) != 0) continue;
       string strT = StringSubstr(n, prefLn);
       datetime t  = (datetime)StringToInteger(strT);
