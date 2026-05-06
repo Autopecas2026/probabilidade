@@ -64,13 +64,24 @@ input double  RSISobrecomprado       = 70.0;     // Limite de sobrecompra
 input bool    UsarFiltroEMA200       = true;     // Filtro master EMA 200
 input int     PeriodoEMAMaster       = 200;      // Período da EMA master
 
+//--- Resultado / Placar
+input string  __Resultado__          = "===== RESULTADO / PLACAR =====";
+input bool    AvaliarResultados      = true;     // Avaliar Win/Loss no fechamento da vela de entrada
+input bool    MarcarVelasResultado   = true;     // Marca vela de entrada com seta verde (win) / vermelha (loss)
+input color   CorWin                 = clrLime;  // Cor do marcador de vitória
+input color   CorLoss                = clrRed;   // Cor do marcador de derrota
+input int     DiasPlacarMostrar      = 3;        // Dias passados a mostrar no placar (além de hoje)
+
 //--- Visual
 input string  __Visual__             = "===== VISUAL =====";
 input color   CorPainelFundo         = clrBlack;
 input color   CorPainelTexto         = clrWhite;
 input color   CorPainelOK            = clrLime;
 input color   CorPainelFalha         = clrTomato;
-input int     TamanhoFontePainel     = 9;
+input int     TamanhoFontePainel     = 13;       // Tamanho da fonte do painel
+input int     LarguraPainel          = 380;      // Largura do painel (px)
+input int     AlturaPainel           = 400;      // Altura do painel (px)
+input int     EspacamentoLinhas      = 26;       // Distância vertical entre linhas (px)
 input string  PrefixoObjetos         = "SCONF_"; // Prefixo de todos os objetos no gráfico
 
 //+------------------------------------------------------------------+
@@ -99,9 +110,29 @@ struct PadraoAtivo
 };
 PadraoAtivo padraoAtual;
 
+//--- Sinal aguardando avaliação (entrada já efetuada, esperando close da vela)
+struct SinalPendente
+{
+   datetime entryCandleTime;   // Open time da vela onde a entrada acontece
+   int      direcao;           // 1 = buy, -1 = sell
+};
+SinalPendente pendentes[];
+
+//--- Placar Win/Loss agrupado por dia
+struct PlacarDia
+{
+   datetime dia;     // Início do dia (00:00 server time)
+   int      wins;
+   int      losses;
+};
+PlacarDia placar[];
+
 //--- Cache de cálculo
-datetime ultimoBarTime = 0;
-int      ultimoSinal = 0;        // 1 = buy, -1 = sell, 0 = nenhum
+datetime ultimoBarTime     = 0;
+int      ultimoSinal       = 0;     // 1 = buy, -1 = sell, 0 = nenhum
+datetime ultimoEntradaTime = 0;     // Open time da vela do último sinal disparado
+datetime ultimoExpiryTime  = 0;     // Close time previsto da vela do último sinal
+int      ultimoResultado   = 0;     // 0 = pendente, 1 = win, -1 = loss
 
 //+------------------------------------------------------------------+
 //| OnInit - Inicialização                                           |
@@ -130,6 +161,11 @@ int OnInit()
    //--- Cria painel se ativado
    if(MostrarPainel)
       CriarPainel();
+
+   //--- Reconstrói placar a partir dos marcadores que ainda existem no gráfico
+   //    (mantém histórico de Win/Loss entre recargas do indicador)
+   if(AvaliarResultados)
+      ReconstruirPlacar();
 
    return(INIT_SUCCEEDED);
 }
@@ -183,6 +219,9 @@ int OnCalculate(const int rates_total,
       return(rates_total);
    }
    ultimoBarTime = time[barAtual];
+
+   //--- Nova vela abriu = vela anterior fechou: avalia Win/Loss dos sinais pendentes
+   if(AvaliarResultados) AvaliarSinaisPendentes();
 
    //==================================================================
    //  PIPELINE DE ANÁLISE - executa todos os módulos
@@ -240,7 +279,8 @@ int OnCalculate(const int rates_total,
    if(pontuacao >= MinConfluencias)
    {
       DispararSinal(direcaoModulo1, motivos, barFechada,
-                    high[barFechada], low[barFechada], time[barFechada]);
+                    high[barFechada], low[barFechada],
+                    time[barFechada], time[barAtual]);
    }
 
    if(MostrarPainel) AtualizarPainel();
@@ -568,13 +608,18 @@ int AnalisaModulo5(int direcao, string &motivo)
 
 //+------------------------------------------------------------------+
 //|  Disparo do sinal: plota seta + label + alerta                   |
+//|  t        = open time da vela do SINAL (a fechada)               |
+//|  tEntrada = open time da vela de ENTRADA (a próxima a fechar)    |
 //+------------------------------------------------------------------+
 void DispararSinal(int direcao, string motivos, int shift,
-                   double hi, double lo, datetime t)
+                   double hi, double lo, datetime t, datetime tEntrada)
 {
    //--- Evita re-disparar o mesmo sinal na mesma barra
-   if(ultimoSinal == direcao && ultimoBarTime == t) return;
-   ultimoSinal = direcao;
+   if(ultimoSinal == direcao && ultimoEntradaTime == tEntrada) return;
+   ultimoSinal       = direcao;
+   ultimoEntradaTime = tEntrada;
+   ultimoExpiryTime  = tEntrada + Period() * 60;
+   ultimoResultado   = 0;   // reseta — próxima avaliação preencherá
 
    double offset = 10.0 * Point * PipMultiplier();
 
@@ -594,12 +639,22 @@ void DispararSinal(int direcao, string motivos, int shift,
       ObjectSetInteger(0, nomeLabel, OBJPROP_FONTSIZE, 8);
    }
 
+   //--- Registra como sinal pendente (será avaliado quando vela de entrada fechar)
+   if(AvaliarResultados)
+   {
+      int n = ArraySize(pendentes);
+      ArrayResize(pendentes, n + 1);
+      pendentes[n].entryCandleTime = tEntrada;
+      pendentes[n].direcao         = direcao;
+   }
+
    //--- Alertas
-   string txt = StringFormat("[%s %s] %s @ %.5f -> %s",
+   string txt = StringFormat("[%s %s] %s vela %s -> fim %s | %s",
                              Symbol(),
                              EnumToString((ENUM_TIMEFRAMES)Period()),
                              (direcao == 1 ? "BUY" : "SELL"),
-                             iClose(NULL, 0, 1),
+                             TimeToString(tEntrada, TIME_MINUTES),
+                             TimeToString(tEntrada + Period()*60, TIME_MINUTES),
                              motivos);
    if(AlertaSonoro) Alert(txt);
    if(AlertaPush)   SendNotification(txt);
@@ -611,30 +666,37 @@ void DispararSinal(int direcao, string motivos, int shift,
 void CriarPainel()
 {
    string nome = PrefixoObjetos + "PNL_BG";
-   if(!ObjectCreate(0, nome, OBJ_RECTANGLE_LABEL, 0, 0, 0))
-   {
-      // já existia
-   }
+   if(ObjectFind(0, nome) < 0)
+      ObjectCreate(0, nome, OBJ_RECTANGLE_LABEL, 0, 0, 0);
    ObjectSetInteger(0, nome, OBJPROP_CORNER, CORNER_LEFT_UPPER);
    ObjectSetInteger(0, nome, OBJPROP_XDISTANCE, 10);
    ObjectSetInteger(0, nome, OBJPROP_YDISTANCE, 20);
-   ObjectSetInteger(0, nome, OBJPROP_XSIZE, 280);
-   ObjectSetInteger(0, nome, OBJPROP_YSIZE, 180);
+   ObjectSetInteger(0, nome, OBJPROP_XSIZE, LarguraPainel);
+   ObjectSetInteger(0, nome, OBJPROP_YSIZE, AlturaPainel);
    ObjectSetInteger(0, nome, OBJPROP_BGCOLOR, CorPainelFundo);
    ObjectSetInteger(0, nome, OBJPROP_BORDER_TYPE, BORDER_FLAT);
    ObjectSetInteger(0, nome, OBJPROP_COLOR, CorPainelTexto);
    ObjectSetInteger(0, nome, OBJPROP_BACK, false);
 
-   //--- Cria as linhas de texto reutilizáveis
-   string linhas[] = {"TIT", "M1", "M2", "M3", "M4", "M5", "PT", "ULT"};
-   for(int i = 0; i < ArraySize(linhas); i++)
+   //--- Linhas: módulos + último/próx + placar (HOJE + DiasPlacarMostrar dias)
+   string linhasFixas[] = {"TIT", "M1", "M2", "M3", "M4", "M5",
+                           "ULT", "PROX", "HOJE"};
+   string nomesLinhas[];
+   ArrayResize(nomesLinhas, ArraySize(linhasFixas) + DiasPlacarMostrar + 1);
+   for(int i = 0; i < ArraySize(linhasFixas); i++)
+      nomesLinhas[i] = linhasFixas[i];
+   for(int d = 0; d < DiasPlacarMostrar; d++)
+      nomesLinhas[ArraySize(linhasFixas) + d] = "DIA" + IntegerToString(d + 1);
+   nomesLinhas[ArraySize(nomesLinhas) - 1] = "HORA";
+
+   for(int i = 0; i < ArraySize(nomesLinhas); i++)
    {
-      string n = PrefixoObjetos + "PNL_" + linhas[i];
+      string n = PrefixoObjetos + "PNL_" + nomesLinhas[i];
       if(ObjectFind(0, n) < 0)
          ObjectCreate(0, n, OBJ_LABEL, 0, 0, 0);
       ObjectSetInteger(0, n, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, n, OBJPROP_XDISTANCE, 20);
-      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 28 + i * 20);
+      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, 28 + i * EspacamentoLinhas);
       ObjectSetInteger(0, n, OBJPROP_FONTSIZE, TamanhoFontePainel);
       ObjectSetString(0, n, OBJPROP_FONT, "Consolas");
       ObjectSetInteger(0, n, OBJPROP_COLOR, CorPainelTexto);
@@ -649,11 +711,6 @@ void CriarPainel()
 //+------------------------------------------------------------------+
 void AtualizarPainel()
 {
-   //--- Recalcula status (apenas indicativos — não geram sinal)
-   int dir = padraoAtual.valido
-             ? (padraoAtual.corGatilho == 1 ? 1 : -1)
-             : 0;
-
    string sM1 = padraoAtual.valido
                 ? StringFormat("%dx%s rep=%d",
                                padraoAtual.tamanho,
@@ -673,7 +730,7 @@ void AtualizarPainel()
    double ema = iMA(NULL, 0, PeriodoEMAMaster, 0, MODE_EMA, PRICE_CLOSE, 1);
    double preco = iClose(NULL, 0, 1);
 
-   //--- Atualiza textos
+   //--- Linhas dos módulos
    AtualizaLinhaPainel("M1", "M1 Padrão : " + sM1, padraoAtual.valido);
    AtualizaLinhaPainel("M2", "M2 S/R    : " + IntegerToString(ArraySize(zonas)) + " zonas",
                        ArraySize(zonas) > 0);
@@ -687,13 +744,47 @@ void AtualizarPainel()
                                     (preco > ema ? "↑EMA" : "↓EMA")),
                        atrOk);
 
-   string ptStr = StringFormat("Sinal último: %s",
-                               (ultimoSinal == 1 ? "BUY" :
-                                ultimoSinal == -1 ? "SELL" : "—"));
-   AtualizaLinhaPainel("PT", ptStr, ultimoSinal != 0);
-   AtualizaLinhaPainel("ULT",
-                       "Tempo: " + TimeToString(TimeCurrent(), TIME_MINUTES|TIME_SECONDS),
-                       true);
+   //--- Último sinal: direção + horário entrada→fim, cor reflete resultado
+   string ultTxt;
+   color  ultCor;
+   if(ultimoSinal == 0)
+   {
+      ultTxt = "Últ.   : —";
+      ultCor = CorPainelTexto;
+   }
+   else
+   {
+      string marcador = (ultimoResultado == 1 ? " WIN"  :
+                         ultimoResultado == -1 ? " LOSS" : " ...");
+      ultTxt = StringFormat("Últ.   : %s %s→%s%s",
+                            (ultimoSinal == 1 ? "BUY " : "SELL"),
+                            TimeToString(ultimoEntradaTime, TIME_MINUTES),
+                            TimeToString(ultimoExpiryTime,  TIME_MINUTES),
+                            marcador);
+      ultCor = (ultimoResultado == 1)  ? CorPainelOK :
+               (ultimoResultado == -1) ? CorPainelFalha : CorPainelTexto;
+   }
+   AtualizaLinhaCor("ULT", ultTxt, ultCor);
+
+   //--- Próxima entrada (sinal pendente que ainda não foi avaliado)
+   AtualizaLinhaCor("PROX", ProximaEntradaTexto(),
+                    ArraySize(pendentes) > 0 ? CorPainelOK : CorPainelTexto);
+
+   //--- Placar do dia atual
+   datetime hoje = DataInicioDia(TimeCurrent());
+   AtualizaLinhaPlacar("HOJE", hoje, "Hoje");
+
+   //--- Placar dos N dias anteriores
+   for(int d = 1; d <= DiasPlacarMostrar; d++)
+   {
+      datetime diaPassado = hoje - d * 86400;
+      AtualizaLinhaPlacar("DIA" + IntegerToString(d), diaPassado,
+                          FormatarDataCurta(diaPassado));
+   }
+
+   AtualizaLinhaCor("HORA",
+                    "Hora   : " + TimeToString(TimeCurrent(), TIME_MINUTES|TIME_SECONDS),
+                    CorPainelTexto);
 }
 
 void AtualizaLinhaPainel(string id, string texto, bool ok)
@@ -703,9 +794,188 @@ void AtualizaLinhaPainel(string id, string texto, bool ok)
    ObjectSetInteger(0, n, OBJPROP_COLOR, ok ? CorPainelOK : CorPainelFalha);
 }
 
+void AtualizaLinhaCor(string id, string texto, color cor)
+{
+   string n = PrefixoObjetos + "PNL_" + id;
+   ObjectSetString(0, n, OBJPROP_TEXT, texto);
+   ObjectSetInteger(0, n, OBJPROP_COLOR, cor);
+}
+
+void AtualizaLinhaPlacar(string id, datetime dia, string rotulo)
+{
+   int wins = 0, losses = 0;
+   for(int i = 0; i < ArraySize(placar); i++)
+   {
+      if(placar[i].dia == dia)
+      {
+         wins   = placar[i].wins;
+         losses = placar[i].losses;
+         break;
+      }
+   }
+   //--- Pad o rótulo para alinhar visualmente (fonte monoespaçada Consolas)
+   string label = rotulo;
+   while(StringLen(label) < 6) label = label + " ";
+
+   string txt;
+   color  cor;
+   int    total = wins + losses;
+   if(total == 0)
+   {
+      txt = label + ": —";
+      cor = CorPainelTexto;
+   }
+   else
+   {
+      int pct = (int)MathRound(100.0 * (double)wins / (double)total);
+      txt = StringFormat("%s: %dW / %dL  (%d%%)", label, wins, losses, pct);
+      cor = (pct >= 60) ? CorPainelOK :
+            (pct <  50) ? CorPainelFalha : CorPainelTexto;
+   }
+   AtualizaLinhaCor(id, txt, cor);
+}
+
+string ProximaEntradaTexto()
+{
+   int n = ArraySize(pendentes);
+   if(n == 0) return "Próx.  : —";
+   //--- mostra o pendente mais recente
+   datetime tEntrada = pendentes[n-1].entryCandleTime;
+   datetime tFim     = tEntrada + Period() * 60;
+   int      dir      = pendentes[n-1].direcao;
+   return StringFormat("Próx.  : %s %s→%s",
+                       (dir == 1 ? "BUY " : "SELL"),
+                       TimeToString(tEntrada, TIME_MINUTES),
+                       TimeToString(tFim,     TIME_MINUTES));
+}
+
+//+------------------------------------------------------------------+
+//| AVALIAÇÃO DE WIN/LOSS                                            |
+//+------------------------------------------------------------------+
+
+//--- Percorre sinais pendentes e avalia os que já tiveram a vela de
+//    entrada fechada. Atualiza placar e desenha marcador no gráfico.
+void AvaliarSinaisPendentes()
+{
+   for(int i = ArraySize(pendentes) - 1; i >= 0; i--)
+   {
+      datetime tEntrada = pendentes[i].entryCandleTime;
+      int shift = iBarShift(NULL, 0, tEntrada, true);
+      if(shift < 1) continue;     // -1 (não achou) ou 0 (ainda formando)
+
+      double oC = iOpen(NULL,  0, shift);
+      double cC = iClose(NULL, 0, shift);
+      double hC = iHigh(NULL,  0, shift);
+      double lC = iLow(NULL,   0, shift);
+      int    dir = pendentes[i].direcao;
+
+      //--- Resultado: BUY ganha se vela fechou verde; SELL ganha se vermelha.
+      //    Doji (close == open) = LOSS (operação não ganhou na direção apostada).
+      bool win = (dir == 1)  ? (cC > oC) :
+                 (dir == -1) ? (cC < oC) : false;
+
+      RegistrarResultado(tEntrada, win);
+      if(MarcarVelasResultado)
+         MarcarVela(tEntrada, dir, win, hC, lC);
+
+      //--- Atualiza referência do "último sinal" se for o mesmo
+      if(tEntrada == ultimoEntradaTime)
+         ultimoResultado = win ? 1 : -1;
+
+      RemoverPendente(i);
+   }
+}
+
+void RemoverPendente(int idx)
+{
+   int n = ArraySize(pendentes);
+   if(idx < 0 || idx >= n) return;
+   for(int i = idx; i < n - 1; i++)
+      pendentes[i] = pendentes[i + 1];
+   ArrayResize(pendentes, n - 1);
+}
+
+//--- Incrementa o contador do dia (cria entrada se ainda não existir)
+void RegistrarResultado(datetime tEntrada, bool win)
+{
+   datetime dia = DataInicioDia(tEntrada);
+   int idx = -1;
+   for(int i = 0; i < ArraySize(placar); i++)
+   {
+      if(placar[i].dia == dia) { idx = i; break; }
+   }
+   if(idx < 0)
+   {
+      idx = ArraySize(placar);
+      ArrayResize(placar, idx + 1);
+      placar[idx].dia    = dia;
+      placar[idx].wins   = 0;
+      placar[idx].losses = 0;
+   }
+   if(win) placar[idx].wins++;
+   else    placar[idx].losses++;
+}
+
+//--- Desenha seta colorida (✓ = win, ✗ = loss) sobre a vela de entrada
+void MarcarVela(datetime t, int dir, bool win, double hi, double lo)
+{
+   string nome = PrefixoObjetos + "RES_" + IntegerToString((int)t);
+   double offset = 15.0 * Point * PipMultiplier();
+   //--- BUY: marcador abaixo da vela; SELL: acima
+   double precoMarc = (dir == 1) ? lo - offset : hi + offset;
+
+   if(ObjectFind(0, nome) < 0)
+      ObjectCreate(0, nome, OBJ_ARROW, 0, t, precoMarc);
+   //--- 251 = ✔ (check), 252 = ✘ (X) — Wingdings
+   ObjectSetInteger(0, nome, OBJPROP_ARROWCODE, win ? 251 : 252);
+   ObjectSetInteger(0, nome, OBJPROP_COLOR,     win ? CorWin : CorLoss);
+   ObjectSetInteger(0, nome, OBJPROP_WIDTH,     3);
+   ObjectSetInteger(0, nome, OBJPROP_BACK,      false);
+   ObjectSetInteger(0, nome, OBJPROP_HIDDEN,    true);
+   ObjectMove(0, nome, 0, t, precoMarc);
+}
+
+//--- Recompõe placar varrendo marcadores que sobraram no gráfico:
+//    permite manter histórico Win/Loss através de recargas do indicador.
+void ReconstruirPlacar()
+{
+   ArrayResize(placar, 0);
+   string pref   = PrefixoObjetos + "RES_";
+   int    prefLn = StringLen(pref);
+   int    total  = ObjectsTotal(0);
+   for(int i = 0; i < total; i++)
+   {
+      string n = ObjectName(0, i);
+      if(StringFind(n, pref) != 0) continue;
+      string strT = StringSubstr(n, prefLn);
+      datetime t  = (datetime)StringToInteger(strT);
+      if(t == 0) continue;
+      color cor   = (color)ObjectGetInteger(0, n, OBJPROP_COLOR);
+      bool  win   = (cor == CorWin);
+      RegistrarResultado(t, win);
+   }
+}
+
 //+------------------------------------------------------------------+
 //| HELPERS                                                          |
 //+------------------------------------------------------------------+
+
+//--- Retorna 00:00 do dia (server time) que contém t
+datetime DataInicioDia(datetime t)
+{
+   MqlDateTime mdt;
+   TimeToStruct(t, mdt);
+   mdt.hour = 0; mdt.min = 0; mdt.sec = 0;
+   return StructToTime(mdt);
+}
+
+//--- Formata "DD/MM" a partir de um datetime
+string FormatarDataCurta(datetime t)
+{
+   MqlDateTime mdt;
+   TimeToStruct(t, mdt);
+   return StringFormat("%02d/%02d", mdt.day, mdt.mon);
+}
 
 //--- Cor da vela em determinado shift (1 = última fechada)
 int CorVela(int shift)
