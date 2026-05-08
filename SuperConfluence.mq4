@@ -74,6 +74,11 @@ input int     DiasPlacarMostrar      = 3;        // Dias passados a mostrar no p
 
 //--- Visual
 input string  __Visual__             = "===== VISUAL =====";
+input bool    PlotarZonasSR          = true;     // Desenhar linhas de Suporte/Resistência no gráfico
+input color   CorSuporte             = clrDodgerBlue;
+input color   CorResistencia         = clrOrangeRed;
+input int     EstiloLinhaSR          = STYLE_DOT;  // Estilo das linhas S/R
+input int     LarguraLinhaSR         = 1;
 input color   CorPainelFundo         = clrBlack;
 input color   CorPainelTexto         = clrWhite;
 input color   CorPainelOK            = clrLime;
@@ -442,6 +447,42 @@ void AtualizaZonasSR()
       if(eFundo) AdicionaZona(lo, iTime(NULL,0,i), false);
 
       if(ArraySize(zonas) >= ZonasMaximas * 2) break;
+   }
+
+   //--- Atualiza desenho das linhas S/R no gráfico
+   if(PlotarZonasSR) PlotarLinhasSR();
+}
+
+//+------------------------------------------------------------------+
+//| Desenha as zonas S/R como linhas horizontais no gráfico          |
+//+------------------------------------------------------------------+
+void PlotarLinhasSR()
+{
+   //--- Remove linhas S/R antigas antes de redesenhar
+   string pref = PrefixoObjetos + "SR_";
+   for(int i = ObjectsTotal(ChartID(), -1, -1) - 1; i >= 0; i--)
+   {
+      string n = ObjectName(ChartID(), i, -1, -1);
+      if(StringFind(n, pref) == 0) ObjectDelete(ChartID(), n);
+   }
+
+   //--- Cria uma HLINE para cada zona ativa
+   for(int i = 0; i < ArraySize(zonas); i++)
+   {
+      string nome = pref + IntegerToString(i);
+      color cor = zonas[i].ehResistencia ? CorResistencia : CorSuporte;
+      if(ObjectCreate(0, nome, OBJ_HLINE, 0, 0, zonas[i].preco))
+      {
+         ObjectSetInteger(0, nome, OBJPROP_COLOR, cor);
+         ObjectSetInteger(0, nome, OBJPROP_STYLE, EstiloLinhaSR);
+         ObjectSetInteger(0, nome, OBJPROP_WIDTH, LarguraLinhaSR);
+         ObjectSetInteger(0, nome, OBJPROP_BACK, true);
+         ObjectSetInteger(0, nome, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, nome, OBJPROP_HIDDEN, true);
+         ObjectSetString(0, nome, OBJPROP_TOOLTIP,
+                         (zonas[i].ehResistencia ? "Resistência " : "Suporte ") +
+                         DoubleToString(zonas[i].preco, Digits));
+      }
    }
 }
 
